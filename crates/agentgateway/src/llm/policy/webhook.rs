@@ -1,11 +1,12 @@
 use ::http::header::CONTENT_TYPE;
 use ::http::{HeaderMap, HeaderValue, header};
 pub use agent_llm::webhook::{Message, ResponseChoice};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::cel::RequestSnapshot;
 use crate::http::{HeaderOrPseudoValue, RequestOrResponse};
-use crate::llm::policy::{Webhook, with_default_timeout};
+use crate::llm::policy::{Webhook, prepare_guardrail_request};
 use crate::proxy::httpproxy::PolicyClient;
 use crate::telemetry::metrics::{OutboundCallKind, OutboundCallSubtype};
 use crate::*;
@@ -88,8 +89,10 @@ pub struct ResponseChoices {
 	pub choices: Vec<ResponseChoice>,
 }
 
+// deny_unknown_fields keeps a malformed Mask or Reject action from falling through the
+// untagged action enums and being treated as a pass.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct PassAction {
 	/// reason is a human readable string that explains the reason for the action.
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -151,7 +154,7 @@ fn build_request_for_request(
 	context: EvaluationContext<'_>,
 	http_headers: &HeaderMap,
 	messages: Vec<Message>,
-) -> anyhow::Result<crate::http::Request> {
+) -> anyhow::Result<::http::Request<Bytes>> {
 	let body = GuardrailsPromptRequest {
 		body: PromptMessages { messages },
 	};
@@ -163,7 +166,7 @@ fn build_request_for_response(
 	context: EvaluationContext<'_>,
 	http_headers: &HeaderMap,
 	choices: Vec<ResponseChoice>,
-) -> anyhow::Result<crate::http::Request> {
+) -> anyhow::Result<::http::Request<Bytes>> {
 	let body = GuardrailsResponseRequest {
 		body: ResponseChoices { choices },
 	};
@@ -176,7 +179,7 @@ fn build_request<T: serde::Serialize>(
 	webhook: &Webhook,
 	context: EvaluationContext<'_>,
 	http_headers: &HeaderMap,
-) -> anyhow::Result<crate::http::Request> {
+) -> anyhow::Result<::http::Request<Bytes>> {
 	let body_bytes = serde_json::to_vec(body)?;
 	let mut rb = ::http::Request::builder()
 		.uri(format!("/{path}"))
@@ -191,9 +194,9 @@ fn build_request<T: serde::Serialize>(
 	}
 	let mut req = rb
 		.header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-		.body(crate::http::Body::from(body_bytes))?;
+		.body(crate::http::Body::empty())?;
 	apply_header_expressions(&mut req, webhook, context);
-	Ok(req)
+	Ok(req.map(|_| Bytes::from(body_bytes)))
 }
 
 /// Apply the configured CEL header expressions to the outgoing webhook request.
@@ -245,18 +248,12 @@ pub(super) async fn send_request(
 	http_headers: &HeaderMap,
 	messages: Vec<Message>,
 ) -> anyhow::Result<GuardrailsPromptResponse> {
-	let whr = with_default_timeout(build_request_for_request(
-		webhook,
-		context,
-		http_headers,
-		messages,
-	)?);
-	let res = Box::pin(
-		client
-			.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Guardrail)
-			.call_reference(whr, &webhook.target),
-	)
-	.await?;
+	let whr = prepare_guardrail_request(
+		client,
+		build_request_for_request(webhook, context, http_headers, messages)?,
+	);
+	let client = client.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Guardrail);
+	let res = webhook.target.call(&client, whr).await?;
 	let parsed = json::from_response_body(res).await?;
 	Ok(parsed)
 }
@@ -268,16 +265,12 @@ pub(super) async fn send_response(
 	http_headers: &HeaderMap,
 	choices: Vec<ResponseChoice>,
 ) -> anyhow::Result<GuardrailsResponseResponse> {
-	let whr = with_default_timeout(build_request_for_response(
-		webhook,
-		context,
-		http_headers,
-		choices,
-	)?);
-	let res = client
-		.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Guardrail)
-		.call_reference(whr, &webhook.target)
-		.await?;
+	let whr = prepare_guardrail_request(
+		client,
+		build_request_for_response(webhook, context, http_headers, choices)?,
+	);
+	let client = client.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Guardrail);
+	let res = webhook.target.call(&client, whr).await?;
 	let parsed = json::from_response_body(res).await?;
 	Ok(parsed)
 }
@@ -291,15 +284,20 @@ mod tests {
 	use super::*;
 	use crate::http::HeaderOrPseudo;
 	use crate::http::jwt::Claims;
-	use crate::llm::policy::FailureMode;
-	use crate::types::agent::SimpleBackendReference;
+	use crate::llm::policy::{FailureMode, RejectAuditAction};
+	use crate::types::agent::{SimpleBackendReference, SimpleBackendReferenceWithPolicies};
 
 	fn webhook(headers: Vec<(HeaderOrPseudo, Arc<cel::Expression>)>) -> Webhook {
 		Webhook {
-			target: SimpleBackendReference::Invalid,
+			target: SimpleBackendReferenceWithPolicies {
+				target: Arc::new(SimpleBackendReference::Invalid),
+				policies: vec![],
+			}
+			.into(),
 			headers,
 			forward_header_matches: vec![],
 			failure_mode: FailureMode::FailClosed,
+			action: RejectAuditAction::Reject,
 		}
 	}
 
@@ -484,5 +482,139 @@ mod tests {
 		assert_eq!(req.uri().path(), "/prefixed/request");
 		// ...but context-dependent ones are skipped.
 		assert!(req.headers().get("x-user").is_none());
+	}
+
+	/// `target` accepts the same `policies` slot extAuthz has: explicit
+	/// `backendTLS`, or an `https://` host that implies it. The historical
+	/// `{host}` form yields no policies, so existing configs are unchanged.
+	#[test]
+	fn target_policies_deserialize_and_https_scheme_implies_tls() {
+		use crate::types::agent::{BackendTrafficPolicy, Target};
+
+		let plain: Webhook = serde_json::from_value(serde_json::json!({
+			"target": {"host": "127.0.0.1:8000"}
+		}))
+		.unwrap();
+		assert!(plain.target.policies.is_empty());
+		let serialized = serde_json::to_value(&plain).unwrap();
+		assert!(serialized["target"].get("policies").is_none());
+
+		let explicit: Webhook = serde_json::from_value(serde_json::json!({
+			"target": {"host": "guard.example.com:8443", "policies": {"backendTLS": {}}}
+		}))
+		.unwrap();
+		assert!(matches!(
+			explicit.target.policies.policies(),
+			[BackendTrafficPolicy::BackendTLS(_)]
+		));
+
+		let scheme: Webhook = serde_json::from_value(serde_json::json!({
+			"target": {"host": "https://guard.example.com"}
+		}))
+		.unwrap();
+		assert!(matches!(
+			scheme.target.target.as_ref(),
+			SimpleBackendReference::InlineBackend(Target::Hostname(host, 443))
+				if host.as_str() == "guard.example.com"
+		));
+		assert!(matches!(
+			scheme.target.policies.policies(),
+			[BackendTrafficPolicy::BackendTLS(_)]
+		));
+	}
+
+	#[test]
+	fn malformed_mask_does_not_parse_as_pass() {
+		let mask = serde_json::json!({
+			"body": {"messages": [{"role": "user", "content": "<masked>", "name": "alice"}]},
+			"reason": "masked"
+		});
+		assert!(serde_json::from_value::<RequestAction>(mask).is_err());
+		let mask = serde_json::json!({
+			"body": {"choices": [{"message": {"role": "assistant", "content": "<masked>", "name": "bot"}}]}
+		});
+		assert!(serde_json::from_value::<ResponseAction>(mask).is_err());
+
+		let pass = serde_json::from_value::<RequestAction>(serde_json::json!({"reason": "ok"}));
+		assert!(matches!(pass, Ok(RequestAction::Pass(_))));
+		let pass = serde_json::from_value::<ResponseAction>(serde_json::json!({}));
+		assert!(matches!(pass, Ok(ResponseAction::Pass(_))));
+	}
+
+	/// The policies are honored on the wire: an https webhook is reached with
+	/// the target's `backendTLS`, and the same target without it (plaintext to
+	/// a TLS listener) fails.
+	#[cfg(feature = "crypto-aws-lc")]
+	#[tokio::test]
+	async fn https_target_is_dialed_with_backend_tls() {
+		use wiremock::matchers::{method, path};
+		use wiremock::{Mock, MockServer, ResponseTemplate};
+
+		use crate::http::backendtls::{BackendTLS, ResolvedBackendTLS};
+		use crate::transport::tls;
+		use crate::types::agent::{BackendTrafficPolicy, Target};
+
+		let _ = rustls::crypto::CryptoProvider::install_default(Arc::unwrap_or_clone(tls::provider()));
+		let certs = wiremock::tls_certs::MockTlsCertificates::random();
+		let server = MockServer::builder()
+			.start_https(certs.get_server_config())
+			.await;
+		Mock::given(method("POST"))
+			.and(path("/request"))
+			.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+				"action": {"body": "blocked by guard", "status_code": 403}
+			})))
+			.mount(&server)
+			.await;
+		let target = Arc::new(SimpleBackendReference::InlineBackend(Target::Address(
+			*server.address(),
+		)));
+		let tls: BackendTLS = ResolvedBackendTLS {
+			root: Some(certs.root_cert.pem().into_bytes()),
+			insecure_host: true,
+			..Default::default()
+		}
+		.try_into()
+		.unwrap();
+		let client = crate::test_helpers::policy_client();
+
+		let mut wh = webhook(vec![]);
+		wh.target = SimpleBackendReferenceWithPolicies {
+			target: target.clone(),
+			policies: vec![BackendTrafficPolicy::BackendTLS(tls)],
+		}
+		.into();
+		let verdict = send_request(
+			&client,
+			&wh,
+			EvaluationContext::new(None, None),
+			&HeaderMap::new(),
+			vec![],
+		)
+		.await
+		.expect("https webhook reachable with backendTLS");
+		assert!(matches!(
+			verdict.action,
+			RequestAction::Reject(RejectAction { ref body, status_code: 403, .. })
+				if body == "blocked by guard"
+		));
+
+		wh.target = SimpleBackendReferenceWithPolicies {
+			target,
+			policies: vec![],
+		}
+		.into();
+		let plaintext = send_request(
+			&client,
+			&wh,
+			EvaluationContext::new(None, None),
+			&HeaderMap::new(),
+			vec![],
+		)
+		.await;
+		assert!(
+			plaintext.is_err(),
+			"plaintext dial to a TLS webhook must fail"
+		);
 	}
 }

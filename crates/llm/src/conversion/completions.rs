@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use agent_core::strng;
-use axum_core::body::Body;
+use agent_http::Body;
 use bytes::Bytes;
 use http::Response;
 use itertools::Itertools;
@@ -9,34 +9,9 @@ use tracing::debug;
 
 use crate::{StreamingUsageGuard, logged_response_parsing, parse, types};
 
-/// Parse a Google error response, handling both single object and array-wrapped formats.
-/// Google's OpenAI-compatible endpoints consistently return `[{"error": {...}}]`
-/// rather than `{"error": {...}}` when using the Vertex AI shim.
-pub(crate) fn parse_google_error(
-	bytes: &Bytes,
-) -> Result<types::completions::typed::GoogleErrorResponse, crate::AIError> {
-	serde_json::from_slice::<types::completions::typed::GoogleErrorResponse>(bytes).or_else(|_| {
-		serde_json::from_slice::<Vec<types::completions::typed::GoogleErrorResponse>>(bytes)
-			.map_err(logged_response_parsing(bytes))?
-			.into_iter()
-			.next()
-			.ok_or_else(|| {
-				crate::AIError::InvalidResponse(agent_core::strng::literal!(
-					"error response missing error details"
-				))
-			})
-	})
-}
-
-pub(crate) fn google_error_type(error: &types::completions::typed::GoogleError) -> &'static str {
-	match error.status.as_deref() {
-		Some("INVALID_ARGUMENT") | Some("FAILED_PRECONDITION") => "invalid_request_error",
-		Some("NOT_FOUND") => "not_found_error",
-		Some("PERMISSION_DENIED") | Some("UNAUTHENTICATED") => "authentication_error",
-		Some("RESOURCE_EXHAUSTED") => "rate_limit_error",
-		_ => "api_error",
-	}
-}
+#[cfg(test)]
+#[path = "completions_tests.rs"]
+mod tests;
 
 pub(crate) fn parse_chat_completion_error(
 	bytes: &Bytes,
@@ -47,11 +22,11 @@ pub(crate) fn parse_chat_completion_error(
 
 /// Translate a Google error response into an OpenAI Chat Completions error response.
 pub fn translate_google_error(bytes: &Bytes) -> Result<Bytes, crate::AIError> {
-	let res = parse_google_error(bytes)?;
+	let res = super::gemini::parse_google_error(bytes)?;
 	let m = types::completions::typed::ChatCompletionErrorResponse {
 		event_id: None,
 		error: types::completions::typed::ChatCompletionError {
-			r#type: Some(google_error_type(&res.error).to_string()),
+			r#type: Some(super::gemini::google_error_type(res.error.status.as_deref()).to_string()),
 			message: res.error.message.clone(),
 			param: None,
 			code: res.error.status.clone().map(serde_json::Value::String),
@@ -66,59 +41,15 @@ pub fn translate_google_error(bytes: &Bytes) -> Result<Bytes, crate::AIError> {
 pub(crate) fn parse_data_url(url: &str) -> Option<(&str, &str)> {
 	let raw = url.strip_prefix("data:")?;
 	let (meta, data) = raw.split_once(',')?;
-	let (media_type, encoding) = meta.split_once(';')?;
-	if !encoding.eq_ignore_ascii_case("base64") {
+	// RFC 2397 allows media-type parameters before the encoding marker:
+	// data:<mediatype>[;param=value]*;base64,<data>
+	let idx = meta.len().checked_sub(";base64".len())?;
+	if !meta.get(idx..)?.eq_ignore_ascii_case(";base64") {
 		return None;
 	}
+	// Parameters such as charset are not part of the media type.
+	let media_type = meta.get(..idx)?.split(';').next().unwrap_or_default();
 	Some((media_type, data))
-}
-
-pub(crate) fn extract_system_text(
-	msg: &types::completions::typed::RequestMessage,
-) -> Option<String> {
-	fn normalize_text(text: &str) -> Option<String> {
-		if text.trim().is_empty() {
-			None
-		} else {
-			Some(text.to_string())
-		}
-	}
-
-	match msg {
-		types::completions::typed::RequestMessage::System(system) => match &system.content {
-			types::completions::typed::RequestSystemMessageContent::Text(text) => normalize_text(text),
-			types::completions::typed::RequestSystemMessageContent::Array(parts) => {
-				let text = parts
-					.iter()
-					.map(|part| match part {
-						types::completions::typed::RequestSystemMessageContentPart::Text(text) => {
-							text.text.as_str()
-						},
-					})
-					.filter(|text| !text.trim().is_empty())
-					.collect::<Vec<_>>()
-					.join("\n");
-				normalize_text(&text)
-			},
-		},
-		types::completions::typed::RequestMessage::Developer(developer) => match &developer.content {
-			types::completions::typed::RequestDeveloperMessageContent::Text(text) => normalize_text(text),
-			types::completions::typed::RequestDeveloperMessageContent::Array(parts) => {
-				let text = parts
-					.iter()
-					.map(|part| match part {
-						types::completions::typed::RequestDeveloperMessageContentPart::Text(text) => {
-							text.text.as_str()
-						},
-					})
-					.filter(|text| !text.trim().is_empty())
-					.collect::<Vec<_>>()
-					.join("\n");
-				normalize_text(&text)
-			},
-		},
-		_ => None,
-	}
 }
 
 pub mod from_messages {
@@ -126,19 +57,17 @@ pub mod from_messages {
 	use std::time::Instant;
 
 	use agent_core::strng;
-	use axum_core::body::Body;
+	use agent_http::Body;
 	use bytes::Bytes;
-	use itertools::Itertools;
-	use messages::{ToolResultContent, ToolResultContentPart};
 	use serde_json::Value;
 	use types::completions::typed as completions;
 	use types::messages::typed as messages;
 
+	use crate::conversion::ir;
 	use crate::parse::sse::SseJsonEvent;
 	use crate::types::ResponseType;
-	use crate::{AIError, StreamingUsageGuard, json, logged_response_parsing, types};
+	use crate::{AIError, StreamingUsageGuard, logged_response_parsing, types};
 
-	/// translate an Anthropic messages to an OpenAI completions request
 	pub fn translate(req: &types::messages::Request) -> Result<Vec<u8>, AIError> {
 		let xlated = translate_request(req)?;
 		serde_json::to_vec(&xlated).map_err(AIError::RequestMarshal)
@@ -147,119 +76,62 @@ pub mod from_messages {
 	pub fn translate_request(
 		req: &types::messages::Request,
 	) -> Result<types::completions::typed::Request, AIError> {
-		let typed = json::convert::<_, messages::Request>(req).map_err(AIError::RequestMarshal)?;
-		Ok(translate_internal(typed))
+		let mut dropped = ir::Drops::logged("messages request fields not sent to completions");
+		let request = ir::messages::request::parse(req, &mut dropped)?;
+		ir::completions::request::render(request, &mut dropped)
 	}
 
-	pub fn translate_response(bytes: &Bytes) -> Result<Box<dyn ResponseType>, AIError> {
-		let resp = serde_json::from_slice::<completions::Response>(bytes)
+	pub fn translate_response(bytes: &Bytes, model: &str) -> Result<Box<dyn ResponseType>, AIError> {
+		let mut resp = serde_json::from_slice::<completions::Response>(bytes)
 			.map_err(logged_response_parsing(bytes))?;
+		if resp.model.is_empty() {
+			resp.model = model.to_string();
+		}
+		let provider_usage = resp.usage.as_ref().map(|u| super::super::ProviderUsage {
+			input_tokens: u.prompt_tokens as u64,
+			total_tokens: u.total_tokens as u64,
+			reasoning_tokens: u
+				.completion_tokens_details
+				.as_ref()
+				.and_then(|d| d.reasoning_tokens),
+			..Default::default()
+		});
+		let id = Some(strng::new(&resp.id));
+		let finish_reasons = resp.finish_reasons();
 		let anthropic = translate_response_internal(resp)?;
-		Ok(Box::new(anthropic))
+		Ok(Box::new(super::super::ProviderResponse {
+			response: anthropic,
+			usage: provider_usage,
+			id,
+			finish_reasons,
+		}))
 	}
 
-	fn translate_response_internal(
+	/// First string among the candidate extension values, in precedence order.
+	/// Integers (stop token ids) and empty strings are not stop sequences.
+	pub(crate) fn stop_sequence_from_fields<'a>(
+		candidates: impl IntoIterator<Item = Option<&'a Value>>,
+	) -> Option<String> {
+		candidates
+			.into_iter()
+			.flatten()
+			.filter_map(|v| v.as_str())
+			.find(|s| !s.is_empty())
+			.map(str::to_owned)
+	}
+
+	/// The stop sequence an engine reports on a buffered or streamed choice, if
+	/// any: vLLM uses `stop_reason`; SGLang uses `matched_stop`.
+	pub(crate) fn choice_stop_sequence(rest: &Value) -> Option<String> {
+		stop_sequence_from_fields([rest.get("stop_reason"), rest.get("matched_stop")])
+	}
+
+	pub(crate) fn translate_response_internal(
 		resp: completions::Response,
 	) -> Result<messages::MessagesResponse, AIError> {
-		let completions::Response {
-			id,
-			choices,
-			model,
-			usage,
-			service_tier,
-			..
-		} = resp;
-		// Anthropic only supports one choice
-		let choice = choices
-			.into_iter()
-			.next()
-			.ok_or_else(|| AIError::InvalidResponse(strng::literal!("chat response missing choices")))?;
-
-		let mut content: Vec<messages::ContentBlock> = Vec::new();
-		if let Some(text) = choice.message.content {
-			content.push(messages::ContentBlock::Text(messages::ContentTextBlock {
-				text,
-				citations: None,
-				cache_control: None,
-			}));
-		}
-		if let Some(tool_calls) = choice.message.tool_calls {
-			content.extend(tool_calls.into_iter().filter_map(|tc| match tc {
-				completions::MessageToolCalls::Function(f) => {
-					let input =
-						serde_json::from_str::<serde_json::Value>(&f.function.arguments).unwrap_or_default();
-					Some(messages::ContentBlock::ToolUse {
-						id: f.id,
-						name: f.function.name,
-						input,
-						cache_control: None,
-					})
-				},
-				completions::MessageToolCalls::Custom(_) => None,
-			}));
-		}
-
-		let stop_reason = choice
-			.finish_reason
-			.map(|r| match r {
-				completions::FinishReason::Stop => messages::StopReason::EndTurn,
-				completions::FinishReason::Length => messages::StopReason::MaxTokens,
-				completions::FinishReason::ToolCalls => messages::StopReason::ToolUse,
-				completions::FinishReason::ContentFilter => messages::StopReason::EndTurn,
-				completions::FinishReason::FunctionCall => messages::StopReason::ToolUse,
-			})
-			.unwrap_or(messages::StopReason::EndTurn);
-
-		let cache_creation_input_tokens = usage.as_ref().and_then(|u| {
-			u.prompt_tokens_details
-				.as_ref()
-				.and_then(|d| d.cache_write_tokens)
-				.or(u.cache_creation_input_tokens)
-				.map(|tokens| tokens as usize)
-		});
-		let cache_read_input_tokens = usage.as_ref().and_then(|u| {
-			u.prompt_tokens_details
-				.as_ref()
-				.and_then(|d| d.cached_tokens)
-				.or(u.cache_read_input_tokens)
-				.map(|tokens| tokens as usize)
-		});
-		Ok(messages::MessagesResponse {
-			id,
-			r#type: "message".to_string(),
-			role: messages::Role::Assistant,
-			model,
-			stop_reason: Some(stop_reason),
-			stop_sequence: None,
-			usage: messages::Usage {
-				input_tokens: usage
-					.as_ref()
-					.map(|u| u.prompt_tokens as usize)
-					.unwrap_or(0)
-					.saturating_sub(cache_creation_input_tokens.unwrap_or(0))
-					.saturating_sub(cache_read_input_tokens.unwrap_or(0)),
-				output_tokens: usage
-					.as_ref()
-					.map(|u| u.completion_tokens as usize)
-					.unwrap_or(0),
-				cache_creation_input_tokens,
-				cache_read_input_tokens,
-				service_tier,
-			},
-			input_audio_tokens: usage.as_ref().and_then(|u| {
-				u.prompt_tokens_details
-					.as_ref()
-					.and_then(|d| d.audio_tokens)
-					.map(|t| t as usize)
-			}),
-			output_audio_tokens: usage.as_ref().and_then(|u| {
-				u.completion_tokens_details
-					.as_ref()
-					.and_then(|d| d.audio_tokens)
-					.map(|t| t as usize)
-			}),
-			content,
-		})
+		let mut dropped = ir::Drops::logged("completions reply fields not sent to messages");
+		let reply = ir::completions::reply::parse(resp, &mut dropped)?;
+		Ok(ir::messages::reply::render(reply))
 	}
 
 	pub fn translate_stream(
@@ -281,12 +153,16 @@ pub mod from_messages {
 			sent_message_start: bool,
 			sent_message_stop: bool,
 			sent_first_token: bool,
+			last_token_at: Option<Instant>,
 			next_block_index: usize,
 			text_block_index: Option<usize>,
+			thinking_block_index: Option<usize>,
+			thinking_signature: Option<String>,
 			tool_block_indices: HashMap<u32, usize>,
 			open_tool_blocks: HashSet<u32>,
 			pending_tool_calls: HashMap<u32, PendingToolCall>,
 			pending_stop_reason: Option<messages::StopReason>,
+			pending_stop_sequence: Option<String>,
 			pending_usage: Option<completions::Usage>,
 		}
 
@@ -308,6 +184,52 @@ pub mod from_messages {
 					messages::MessagesStreamEvent::ContentBlockStop { index },
 				);
 			}
+		}
+
+		fn close_thinking_block(
+			state: &mut StreamState,
+			events: &mut Vec<(&'static str, messages::MessagesStreamEvent)>,
+		) {
+			if let Some(index) = state.thinking_block_index.take() {
+				if let Some(signature) = state.thinking_signature.take() {
+					push_event(
+						events,
+						messages::MessagesStreamEvent::ContentBlockDelta {
+							index,
+							delta: messages::ContentBlockDelta::SignatureDelta { signature },
+						},
+					);
+				}
+				push_event(
+					events,
+					messages::MessagesStreamEvent::ContentBlockStop { index },
+				);
+			}
+		}
+
+		fn open_thinking_block(
+			state: &mut StreamState,
+			events: &mut Vec<(&'static str, messages::MessagesStreamEvent)>,
+		) -> usize {
+			if let Some(index) = state.thinking_block_index {
+				return index;
+			}
+			close_text_block(state, events);
+			close_all_tool_blocks(state, events);
+			let index = state.next_block_index;
+			state.next_block_index += 1;
+			state.thinking_block_index = Some(index);
+			push_event(
+				events,
+				messages::MessagesStreamEvent::ContentBlockStart {
+					index,
+					content_block: messages::ContentBlock::Thinking {
+						thinking: String::new(),
+						signature: String::new(),
+					},
+				},
+			);
+			index
 		}
 
 		fn close_all_tool_blocks(
@@ -342,6 +264,7 @@ pub mod from_messages {
 				return index;
 			}
 			close_all_tool_blocks(state, events);
+			close_thinking_block(state, events);
 			let index = state.next_block_index;
 			state.next_block_index += 1;
 			state.text_block_index = Some(index);
@@ -349,11 +272,7 @@ pub mod from_messages {
 				events,
 				messages::MessagesStreamEvent::ContentBlockStart {
 					index,
-					content_block: messages::ContentBlock::Text(messages::ContentTextBlock {
-						text: "".to_string(),
-						citations: None,
-						cache_control: None,
-					}),
+					content_block: messages::ContentBlock::text("".to_string()),
 				},
 			);
 			index
@@ -367,6 +286,7 @@ pub mod from_messages {
 			name: String,
 		) -> usize {
 			close_text_block(state, events);
+			close_thinking_block(state, events);
 			let index = *state
 				.tool_block_indices
 				.entry(tool_index)
@@ -396,13 +316,19 @@ pub mod from_messages {
 		}
 
 		fn maybe_set_first_token(state: &mut StreamState, log: &StreamingUsageGuard) {
-			if state.sent_first_token {
+			let now = Instant::now();
+			if !state.sent_first_token {
+				state.sent_first_token = true;
+				state.last_token_at = Some(now);
+				log.update(|r| {
+					r.response.first_token = Some(now);
+				});
 				return;
 			}
-			state.sent_first_token = true;
-			log.update(|r| {
-				r.response.first_token = Some(Instant::now());
-			});
+			if let Some(prev) = state.last_token_at.replace(now) {
+				let gap = now.duration_since(prev);
+				log.update(|r| r.response.inter_chunk_latencies.record(gap));
+			}
 		}
 
 		fn flush_message_end(
@@ -430,6 +356,7 @@ pub mod from_messages {
 			};
 			let finish_reason = crate::types::serialize_str(&stop_reason);
 
+			close_thinking_block(state, events);
 			close_text_block(state, events);
 			close_all_tool_blocks(state, events);
 
@@ -454,7 +381,7 @@ pub mod from_messages {
 						(u.prompt_tokens as usize)
 							.saturating_sub(cache_creation_input_tokens.unwrap_or(0))
 							.saturating_sub(cache_read_input_tokens.unwrap_or(0)),
-						u.completion_tokens as usize,
+						u.output_tokens() as usize,
 					)
 				})
 				.unwrap_or((0, 0));
@@ -464,13 +391,14 @@ pub mod from_messages {
 				messages::MessagesStreamEvent::MessageDelta {
 					delta: messages::MessageDelta {
 						stop_reason: Some(stop_reason),
-						stop_sequence: None,
+						stop_sequence: state.pending_stop_sequence.take(),
 					},
 					usage: messages::MessageDeltaUsage {
 						input_tokens: Some(input_tokens),
 						output_tokens: Some(output_tokens),
 						cache_creation_input_tokens,
 						cache_read_input_tokens,
+						..Default::default()
 					},
 				},
 			);
@@ -480,8 +408,12 @@ pub mod from_messages {
 			if let Some(usage) = usage {
 				log.update(|r| {
 					r.response.input_tokens = Some(usage.prompt_tokens as u64);
-					r.response.output_tokens = Some(usage.completion_tokens as u64);
+					r.response.output_tokens = Some(usage.output_tokens() as u64);
 					r.response.total_tokens = Some(usage.total_tokens as u64);
+					r.response.reasoning_tokens = usage
+						.completion_tokens_details
+						.as_ref()
+						.and_then(|d| d.reasoning_tokens);
 					r.response.cache_creation_input_tokens =
 						cache_creation_input_tokens.map(|tokens| tokens as u64);
 					r.response.cached_input_tokens = cache_read_input_tokens.map(|tokens| tokens as u64);
@@ -512,6 +444,7 @@ pub mod from_messages {
 		>(b, buffer_limit, move |evt| {
 			let mut events: Vec<(&'static str, messages::MessagesStreamEvent)> = Vec::new();
 			match evt {
+				SseJsonEvent::Eof | SseJsonEvent::Error => return events,
 				SseJsonEvent::Done => {
 					flush_message_end(&mut state, &mut events, &log, true, log_content.tool_calls);
 					return events;
@@ -529,28 +462,14 @@ pub mod from_messages {
 						push_event(
 							&mut events,
 							messages::MessagesStreamEvent::MessageStart {
-								message: messages::MessagesResponse {
-									id: f.id.clone(),
-									r#type: "message".to_string(),
-									role: messages::Role::Assistant,
-									content: vec![],
-									model: f.model.clone(),
-									stop_reason: None,
-									stop_sequence: None,
-									usage: messages::Usage {
-										input_tokens: 0,
-										output_tokens: 0,
-										cache_creation_input_tokens: None,
-										cache_read_input_tokens: None,
-										service_tier: None,
-									},
-									input_audio_tokens: None,
-									output_audio_tokens: None,
-								},
+								message: messages::MessagesResponse::start(f.id.clone(), f.model.clone()),
 							},
 						);
 
-						log.update(|r| r.response.provider_model = Some(strng::new(&f.model)));
+						log.update(|r| {
+							r.response.provider_model = Some(strng::new(&f.model));
+							r.response.response_id = Some(strng::new(&f.id));
+						});
 					}
 
 					if let Some(usage) = f.usage {
@@ -558,6 +477,32 @@ pub mod from_messages {
 					}
 
 					if let Some(choice) = f.choices.first() {
+						if let Some(thinking) = choice.delta.reasoning() {
+							let index = open_thinking_block(&mut state, &mut events);
+							maybe_set_first_token(&mut state, &log);
+							push_event(
+								&mut events,
+								messages::MessagesStreamEvent::ContentBlockDelta {
+									index,
+									delta: messages::ContentBlockDelta::ThinkingDelta {
+										thinking: thinking.to_string(),
+									},
+								},
+							);
+						}
+						// The signature goes out when the block closes, as a Messages stream sends it.
+						// Reasoning that is withheld arrives as a signature with no text, before any block
+						// has been opened, and opens one of its own to carry it.
+						if let Some(signature) = choice
+							.delta
+							.reasoning_signature
+							.as_deref()
+							.filter(|s| !s.is_empty())
+							&& (state.thinking_block_index.is_some() || state.next_block_index == 0)
+						{
+							open_thinking_block(&mut state, &mut events);
+							state.thinking_signature = Some(signature.to_string());
+						}
 						if let Some(content) = choice.delta.content.as_deref().filter(|s| !s.is_empty()) {
 							let index = open_text_block(&mut state, &mut events);
 							maybe_set_first_token(&mut state, &log);
@@ -595,7 +540,9 @@ pub mod from_messages {
 										}
 										if let Some(args) = &function.arguments {
 											entry.pending_json.push_str(args);
-											entry.arguments.push_str(args);
+											if log_content.tool_calls {
+												entry.arguments.push_str(args);
+											}
 										}
 									}
 
@@ -630,13 +577,27 @@ pub mod from_messages {
 						}
 
 						if let Some(finish_reason) = &choice.finish_reason {
-							let stop_reason = match finish_reason {
+							if let Some(reason) = crate::types::serialize_str(finish_reason) {
+								log.update(|r| {
+									r.response
+										.set_finish_reason(choice.index as usize, reason.clone())
+								});
+							}
+							let mut stop_reason = match finish_reason {
 								completions::FinishReason::Stop => messages::StopReason::EndTurn,
 								completions::FinishReason::Length => messages::StopReason::MaxTokens,
 								completions::FinishReason::ToolCalls => messages::StopReason::ToolUse,
 								completions::FinishReason::ContentFilter => messages::StopReason::Refusal,
 								completions::FinishReason::FunctionCall => messages::StopReason::ToolUse,
 							};
+							// Same contract as the buffered path: a named stop sequence is
+							// `stop_sequence`, not `end_turn`.
+							if stop_reason == messages::StopReason::EndTurn
+								&& let Some(seq) = choice_stop_sequence(&choice.rest)
+							{
+								stop_reason = messages::StopReason::StopSequence;
+								state.pending_stop_sequence = Some(seq);
+							}
 							state.pending_stop_reason = Some(stop_reason);
 						}
 					}
@@ -661,7 +622,36 @@ pub mod from_messages {
 	}
 
 	pub fn translate_error(bytes: &Bytes, status: ::http::StatusCode) -> Result<Bytes, AIError> {
-		let res = super::parse_chat_completion_error(bytes)?;
+		let mut res = super::parse_chat_completion_error(bytes)?;
+		// Claude Code uses this marker to compact and retry a rejected prompt.
+		// Do not override an existing capability marker or a different structured code.
+		let context_overflow = status == ::http::StatusCode::BAD_REQUEST
+			&& match res.error.code.as_ref().and_then(Value::as_str) {
+				Some(code) => code == "context_length_exceeded",
+				None => {
+					let message = res.error.message.to_ascii_lowercase();
+					[
+						"prompt is too long",
+						"input is too long for requested model",
+						"exceeds the context window",
+						"exceed context limit",
+						"maximum context length is",
+						"model's maximum context limit",
+						"is longer than the model's context length",
+						"input tokens exceed the configured limit",
+						"exceeds the available context size",
+					]
+					.iter()
+					.any(|pattern| message.contains(pattern))
+				},
+			};
+		if context_overflow {
+			res.error.r#type = Some("invalid_request_error".to_string());
+			if !res.error.message.contains("capability_rejected:") {
+				// Keep a whitespace boundary after the capability token.
+				res.error.message = format!("capability_rejected: prompt_too_long {}", res.error.message);
+			}
+		}
 		let m = messages::MessagesErrorResponse {
 			r#type: "error".to_string(),
 			error: messages::MessagesError {
@@ -672,456 +662,6 @@ pub mod from_messages {
 		Ok(Bytes::from(
 			serde_json::to_vec(&m).map_err(AIError::ResponseMarshal)?,
 		))
-	}
-
-	/// Convert an Anthropic image source JSON value into an OpenAI-compatible URL string.
-	/// Base64 sources become `data:` URIs; URL sources pass through directly.
-	fn anthropic_source_to_url(source: &serde_json::Value) -> Option<String> {
-		let source_type = source.get("type")?.as_str()?;
-		match source_type {
-			"base64" => {
-				let media_type = source.get("media_type")?.as_str()?;
-				let data = source.get("data")?.as_str()?;
-				Some(format!("data:{media_type};base64,{data}"))
-			},
-			"url" => {
-				let url = source.get("url")?.as_str()?;
-				Some(url.to_string())
-			},
-			_ => None,
-		}
-	}
-
-	#[allow(deprecated)]
-	fn translate_internal(req: messages::Request) -> completions::Request {
-		let messages::Request {
-			messages,
-			system,
-			model,
-			max_tokens,
-			stop_sequences,
-			stream,
-			temperature,
-			top_p,
-			top_k: _,
-			tools,
-			tool_choice,
-			metadata,
-			thinking,
-			output_config,
-		} = req;
-
-		// Explicit prompt-cache breakpoints are accepted only by GPT 5.6 and newer models.
-		let supports_prompt_cache_breakpoint = model
-			.strip_prefix("gpt-")
-			.and_then(|model| model.split('-').next())
-			.and_then(|version| version.split_once('.'))
-			.and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)))
-			.is_some_and(|version| version >= (5, 6));
-		let cache_breakpoint = |cache_control: Option<messages::CacheControlEphemeral>| {
-			cache_control
-				.filter(|_| supports_prompt_cache_breakpoint)
-				.map(Into::into)
-		};
-
-		let adaptive_thinking_requested = thinking
-			.as_ref()
-			.is_some_and(|t| matches!(t, messages::ThinkingInput::Adaptive {}));
-		let output_effort = output_config.as_ref().and_then(|cfg| cfg.effort);
-		let reasoning_effort = if adaptive_thinking_requested {
-			Some(match output_effort {
-				Some(messages::ThinkingEffort::Low) => completions::ReasoningEffort::Low,
-				Some(messages::ThinkingEffort::Medium) => completions::ReasoningEffort::Medium,
-				Some(messages::ThinkingEffort::High) => completions::ReasoningEffort::High,
-				Some(messages::ThinkingEffort::Xhigh) => completions::ReasoningEffort::Xhigh,
-				Some(messages::ThinkingEffort::Max) => completions::ReasoningEffort::Max,
-				// Anthropic adaptive thinking defaults to high effort when omitted.
-				None => completions::ReasoningEffort::High,
-			})
-		} else {
-			None
-		};
-		let response_format = output_config
-			.as_ref()
-			.and_then(|cfg| cfg.format.as_ref())
-			.map(|format| match format {
-				messages::OutputFormat::JsonSchema { schema } => completions::ResponseFormat::JsonSchema {
-					json_schema: completions::ResponseFormatJsonSchema {
-						description: None,
-						name: "structured_output".to_string(),
-						schema: schema.clone(),
-						strict: None,
-					},
-				},
-			});
-
-		let mut msgs: Vec<completions::RequestMessage> = Vec::new();
-
-		// Preserve system block boundaries regardless of caching metadata.
-		if let Some(system) = system {
-			let content = match system {
-				messages::SystemPrompt::Text(text) => completions::RequestSystemMessageContent::Text(text),
-				messages::SystemPrompt::Blocks(blocks) => completions::RequestSystemMessageContent::Array(
-					blocks
-						.into_iter()
-						.map(|block| match block {
-							messages::SystemContentBlock::Text {
-								text,
-								cache_control,
-							} => completions::RequestSystemMessageContentPart::Text(
-								completions::RequestMessageContentPartText {
-									text,
-									prompt_cache_breakpoint: cache_breakpoint(cache_control),
-								},
-							),
-						})
-						.collect(),
-				),
-			};
-			msgs.push(completions::RequestMessage::System(
-				completions::RequestSystemMessage {
-					content,
-					name: None,
-				},
-			));
-		}
-
-		// Convert messages from Anthropic to universal format
-		for msg in messages {
-			match msg.role {
-				messages::Role::User => {
-					let mut parts: Vec<completions::RequestUserMessageContentPart> = Vec::new();
-
-					for block in msg.content {
-						match block {
-							messages::ContentBlock::Text(messages::ContentTextBlock {
-								text,
-								cache_control,
-								..
-							}) => {
-								parts.push(completions::RequestUserMessageContentPart::Text(
-									completions::RequestMessageContentPartText {
-										text,
-										prompt_cache_breakpoint: cache_breakpoint(cache_control),
-									},
-								));
-							},
-							messages::ContentBlock::Image(messages::ContentImageBlock { source, .. }) => {
-								if let Some(url) = anthropic_source_to_url(&source) {
-									parts.push(completions::RequestUserMessageContentPart::ImageUrl(
-										completions::RequestMessageContentPartImage {
-											image_url: completions::ImageUrl { url, detail: None },
-											// OpenAI rejects cache breakpoints on image parts even though the
-											// Chat Completions schema exposes this field.
-											prompt_cache_breakpoint: None,
-										},
-									));
-								}
-							},
-							messages::ContentBlock::ToolResult {
-								tool_use_id,
-								content,
-								cache_control,
-								..
-							} => {
-								let tool_content = match content {
-									ToolResultContent::Text(t) => match cache_breakpoint(cache_control) {
-										Some(breakpoint) => completions::RequestToolMessageContent::Array(vec![
-											completions::RequestToolMessageContentPart::Text(
-												completions::RequestMessageContentPartText {
-													text: t,
-													prompt_cache_breakpoint: Some(breakpoint),
-												},
-											),
-										]),
-										None => completions::RequestToolMessageContent::Text(t),
-									},
-									ToolResultContent::Array(arr) => {
-										let mut tool_parts = Vec::new();
-										let mut trailing_cache_control =
-											cache_control.filter(|_| supports_prompt_cache_breakpoint);
-										for part in arr {
-											match part {
-												ToolResultContentPart::Text {
-													text,
-													cache_control,
-													..
-												} => tool_parts.push(completions::RequestToolMessageContentPart::Text(
-													completions::RequestMessageContentPartText {
-														text,
-														prompt_cache_breakpoint: cache_breakpoint(cache_control),
-													},
-												)),
-												ToolResultContentPart::Image { cache_control, .. }
-												| ToolResultContentPart::Document { cache_control, .. }
-												| ToolResultContentPart::SearchResult { cache_control, .. } => {
-													if supports_prompt_cache_breakpoint {
-														trailing_cache_control = trailing_cache_control.or(cache_control);
-													}
-												},
-											}
-										}
-										if let Some(cache_control) = trailing_cache_control {
-											let breakpoint = Some(cache_control.into());
-											if let Some(completions::RequestToolMessageContentPart::Text(part)) =
-												tool_parts.last_mut()
-											{
-												part.prompt_cache_breakpoint = breakpoint;
-											} else {
-												tool_parts.push(completions::RequestToolMessageContentPart::Text(
-													completions::RequestMessageContentPartText {
-														text: String::new(),
-														prompt_cache_breakpoint: breakpoint,
-													},
-												));
-											}
-										}
-										completions::RequestToolMessageContent::Array(tool_parts)
-									},
-								};
-								msgs.push(completions::RequestMessage::Tool(
-									completions::RequestToolMessage {
-										content: tool_content,
-										tool_call_id: tool_use_id,
-									},
-								));
-							},
-							messages::ContentBlock::ServerToolUse { .. }
-							| messages::ContentBlock::ToolUse { .. } => {},
-							_ => {},
-						}
-					}
-
-					if !parts.is_empty() {
-						msgs.push(completions::RequestMessage::User(
-							completions::RequestUserMessage {
-								content: completions::RequestUserMessageContent::Array(parts),
-								name: None,
-							},
-						));
-					}
-				},
-				messages::Role::Assistant => {
-					let mut assistant_parts = Vec::new();
-					let mut tool_calls: Vec<completions::MessageToolCalls> = Vec::new();
-					for block in msg.content {
-						match block {
-							messages::ContentBlock::Text(messages::ContentTextBlock {
-								text,
-								cache_control,
-								..
-							}) => assistant_parts.push(completions::RequestAssistantMessageContentPart::Text(
-								completions::RequestMessageContentPartText {
-									text,
-									prompt_cache_breakpoint: cache_breakpoint(cache_control),
-								},
-							)),
-							messages::ContentBlock::ToolUse {
-								id, name, input, ..
-							} => {
-								tool_calls.push(completions::MessageToolCalls::Function(
-									completions::MessageToolCall {
-										id,
-										function: completions::FunctionCall {
-											name,
-											arguments: serde_json::to_string(&input).unwrap_or_default(),
-										},
-									},
-								));
-							},
-							messages::ContentBlock::Thinking { .. } => {
-								// TODO
-							},
-							messages::ContentBlock::RedactedThinking { .. } => {
-								// TODO
-							},
-							_ => {},
-						}
-					}
-					if !assistant_parts.is_empty() || !tool_calls.is_empty() {
-						msgs.push(completions::RequestMessage::Assistant(
-							completions::RequestAssistantMessage {
-								content: if assistant_parts.is_empty() {
-									None
-								} else {
-									Some(completions::RequestAssistantMessageContent::Array(
-										assistant_parts,
-									))
-								},
-								name: None,
-								tool_calls: if tool_calls.is_empty() {
-									None
-								} else {
-									Some(tool_calls)
-								},
-								refusal: None,
-								audio: None,
-								function_call: None,
-								reasoning_content: None,
-								reasoning_signature: None,
-							},
-						));
-					}
-				},
-				messages::Role::System => {
-					let parts = msg
-						.content
-						.into_iter()
-						.filter_map(|block| match block {
-							messages::ContentBlock::Text(messages::ContentTextBlock {
-								text,
-								cache_control,
-								..
-							}) => Some(completions::RequestSystemMessageContentPart::Text(
-								completions::RequestMessageContentPartText {
-									text,
-									prompt_cache_breakpoint: cache_breakpoint(cache_control),
-								},
-							)),
-							_ => None,
-						})
-						.collect::<Vec<_>>();
-					if !parts.is_empty() {
-						msgs.push(completions::RequestMessage::System(
-							completions::RequestSystemMessage {
-								content: completions::RequestSystemMessageContent::Array(parts),
-								name: None,
-							},
-						));
-					}
-				},
-			}
-		}
-
-		let tools: Vec<completions::Tool> = tools
-			.into_iter()
-			.flat_map(|tools| tools.into_iter())
-			.filter_map(|tool| match tool {
-				messages::Tool::Custom(tool) => {
-					Some(completions::Tool::Function(completions::FunctionTool {
-						function: completions::FunctionObject {
-							name: tool.name,
-							description: tool.description,
-							parameters: Some(tool.input_schema),
-							strict: None,
-						},
-					}))
-				},
-				// OpenAI completions has no equivalent of an Anthropic server-executed tool
-				// (e.g. web_search_20250305); drop it rather than fail the whole request.
-				messages::Tool::Server(tool) => {
-					tracing::warn!(
-						"Unsupported server tool in completions conversion: {:?}",
-						tool
-					);
-					None
-				},
-			})
-			.collect_vec();
-
-		// OpenAI rejects reasoning+tools+modern models+chat completions API combination.
-		// TODO: Move Messages requests with reasoning and function tools to the Responses API.
-		// Allow anything that is not a gpt model, unless its a known-allowed one.
-		let supports_reasoning_with_tools = !model.starts_with("gpt-")
-			|| model == "gpt-5"
-			|| model.starts_with("gpt-5-")
-			|| model.starts_with("gpt-5.1")
-			|| model.starts_with("gpt-5.2");
-		let reasoning_effort = if !tools.is_empty() && !supports_reasoning_with_tools {
-			Some(completions::ReasoningEffort::None)
-		} else {
-			reasoning_effort
-		};
-
-		let mut parallel_tool_calls = None;
-		let tool_choice = tool_choice.map(|choice| match choice {
-			messages::ToolChoice::Auto {
-				disable_parallel_tool_use,
-			} => {
-				parallel_tool_calls = disable_parallel_tool_use.map(|d| !d);
-				completions::ToolChoiceOption::Mode(completions::ToolChoiceOptions::Auto)
-			},
-			messages::ToolChoice::Any {
-				disable_parallel_tool_use,
-			} => {
-				parallel_tool_calls = disable_parallel_tool_use.map(|d| !d);
-				completions::ToolChoiceOption::Mode(completions::ToolChoiceOptions::Required)
-			},
-			messages::ToolChoice::Tool {
-				name,
-				disable_parallel_tool_use,
-			} => {
-				parallel_tool_calls = disable_parallel_tool_use.map(|d| !d);
-				completions::ToolChoiceOption::Function(completions::NamedToolChoice {
-					function: completions::FunctionName { name },
-				})
-			},
-			messages::ToolChoice::None {} => {
-				completions::ToolChoiceOption::Mode(completions::ToolChoiceOptions::None)
-			},
-		});
-
-		// Preserve the common `user_id` field when mapping Messages -> OpenAI chat completions.
-		// The rest of `messages.metadata` is handled only on provider-native Messages paths.
-		// Forwarding it here breaks OpenAI-compatible backends because `metadata` requires `store=true`,
-		// which agentgateway does not set on this path.
-		let user_id = metadata
-			.as_ref()
-			.and_then(|m| m.fields.get("user_id").cloned());
-
-		let stop = if stop_sequences.is_empty() {
-			None
-		} else {
-			Some(completions::Stop::StringArray(stop_sequences))
-		};
-
-		completions::Request {
-			model: Some(model),
-			moderation: None,
-			messages: msgs,
-			stream: Some(stream),
-			temperature,
-			top_p,
-			max_completion_tokens: Some(max_tokens as u32),
-			max_tokens: None,
-			stop,
-			tools: if tools.is_empty() { None } else { Some(tools) },
-			tool_choice,
-			user: user_id,
-			// Internal vendor extensions are only for completions-originated requests.
-			// messages -> completions should emit OpenAI-compatible payloads only.
-			vendor_extensions: completions::RequestVendorExtensions::default(),
-			stream_options: if stream {
-				Some(completions::StreamOptions {
-					include_usage: Some(true),
-					include_obfuscation: None,
-				})
-			} else {
-				None
-			},
-			frequency_penalty: None,
-			presence_penalty: None,
-			seed: None,
-			// Fields not applicable from Anthropic Messages
-			store: None,
-			reasoning_effort,
-			metadata: None,
-			logit_bias: None,
-			logprobs: None,
-			top_logprobs: None,
-			n: None,
-			modalities: None,
-			prediction: None,
-			audio: None,
-			response_format,
-			#[allow(deprecated)]
-			function_call: None,
-			#[allow(deprecated)]
-			functions: None,
-			service_tier: None,
-			parallel_tool_calls,
-			web_search_options: None,
-		}
 	}
 }
 
@@ -1195,6 +735,7 @@ pub fn passthrough_stream(
 	resp.map(|b| {
 		let mut seen_provider = false;
 		let mut saw_token = false;
+		let mut last_token_at: Option<Instant> = None;
 		parse::sse::json_passthrough::<types::completions::typed::StreamResponse>(
 			b,
 			buffer_limit,
@@ -1207,6 +748,18 @@ pub fn passthrough_stream(
 							.and_then(|choice| choice.finish_reason.as_ref())
 						{
 							finish_reason = crate::types::serialize_str(reason);
+						}
+						for choice in &f.choices {
+							if let Some(reason) = choice
+								.finish_reason
+								.as_ref()
+								.and_then(crate::types::serialize_str)
+							{
+								log.update(|r| {
+									r.response
+										.set_finish_reason(choice.index as usize, reason.clone())
+								});
+							}
 						}
 						if let Some(c) = completion.as_mut()
 							&& let Some(delta) = f.choices.first().and_then(|c| c.delta.content.as_deref())
@@ -1231,16 +784,22 @@ pub fn passthrough_stream(
 								}
 							}
 						}
+						let now = Instant::now();
 						if !saw_token {
 							saw_token = true;
+							last_token_at = Some(now);
 							log.update(|r| {
-								r.response.first_token = Some(Instant::now());
+								r.response.first_token = Some(now);
 							});
+						} else if let Some(prev) = last_token_at.replace(now) {
+							let gap = now.duration_since(prev);
+							log.update(|r| r.response.inter_chunk_latencies.record(gap));
 						}
 						if !seen_provider {
 							seen_provider = true;
 							log.update(|r| {
 								r.response.provider_model = Some(strng::new(&f.model));
+								r.response.response_id = Some(strng::new(&f.id));
 								r.response.service_tier = f.service_tier.as_deref().map(Into::into);
 							});
 						}
@@ -1251,7 +810,7 @@ pub fn passthrough_stream(
 									.prompt_tokens_details
 									.as_ref()
 									.and_then(|d| d.audio_tokens);
-								r.response.output_tokens = Some(u.completion_tokens as u64);
+								r.response.output_tokens = Some(u.output_tokens() as u64);
 								r.response.output_audio_tokens = u
 									.completion_tokens_details
 									.as_ref()

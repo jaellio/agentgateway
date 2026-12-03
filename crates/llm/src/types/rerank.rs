@@ -3,7 +3,7 @@ use agent_core::strng;
 use serde::{Deserialize, Serialize};
 
 use crate::types::RequestType;
-use crate::{AIError, InputFormat, LLMRequest, LLMRequestParams, SimpleChatCompletionMessage};
+use crate::{AIError, InputFormat, LLMRequest, SimpleChatCompletionMessage};
 
 /// Canonical rerank request, modeled on the Cohere `/v2/rerank` API.
 /// Unknown fields are preserved via `rest` for passthrough to compatible providers.
@@ -95,6 +95,12 @@ pub struct BilledUnits {
 }
 
 impl RequestType for Request {
+	fn input_format() -> crate::InputFormat {
+		crate::InputFormat::Rerank
+	}
+	fn body_is_json(&self) -> bool {
+		true
+	}
 	fn model(&mut self) -> &mut Option<String> {
 		&mut self.model
 	}
@@ -110,15 +116,11 @@ impl RequestType for Request {
 	fn to_llm_request(&self, provider: Strng, _tokenize: bool) -> Result<LLMRequest, AIError> {
 		let model = strng::new(self.model.as_deref().unwrap_or_default());
 		Ok(LLMRequest {
-			input_tokens: None,
 			input_format: InputFormat::Rerank,
 			cache_convention: crate::CacheTokenConvention::pending(),
 			request_model: model,
 			provider,
-			streaming: false,
-			params: LLMRequestParams::default(),
-			prompt: Default::default(),
-			provider_state: None,
+			..Default::default()
 		})
 	}
 
@@ -130,7 +132,7 @@ impl RequestType for Request {
 		unimplemented!("set_messages is used for prompt guard; prompt guard is disabled for rerank.")
 	}
 
-	fn visit_text_mut(&mut self, _f: &mut dyn FnMut(&mut String)) {
+	fn visit_text_mut(&mut self, _f: &mut dyn FnMut(crate::types::RequestText, &mut String)) {
 		unimplemented!("visit_text_mut is used for prompt guard; prompt guard is disabled for rerank.")
 	}
 }
@@ -173,7 +175,7 @@ impl crate::types::ResponseType for Response {
 		serde_json::to_vec(self)
 	}
 
-	fn visit_text_mut(&mut self, _f: &mut dyn FnMut(&mut String)) {}
+	fn visit_text_mut(&mut self, _f: &mut dyn FnMut(crate::types::ResponseText, &mut String)) {}
 }
 
 /// Parse a rerank response, accepting either Cohere's `results` or Voyage's `data` key.

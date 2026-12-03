@@ -31,6 +31,93 @@ fn join_tool_call_id(base: String, signature: Option<&str>) -> String {
 	}
 }
 
+/// Passthrough for native Gemini inbound: forward the `:streamGenerateContent?alt=sse` SSE
+/// bytes untouched while extracting usage for telemetry. Gemini attaches cumulative
+/// `usageMetadata` to chunks with the full totals on the final event, so updating on every
+/// chunk leaves the last event's counts in the log even on early client disconnect.
+pub fn passthrough_stream(
+	b: agent_http::Body,
+	buffer_limit: usize,
+	log: crate::StreamingUsageGuard,
+	log_content: crate::LogContentFields,
+) -> agent_http::Body {
+	use std::time::Instant;
+	let mut saw_token = false;
+	crate::parse::sse::json_passthrough::<vg::GenerateContentResponse>(b, buffer_limit, move |f| {
+		// Gemini never sends a [DONE] sentinel, so f(None) does not fire; all bookkeeping
+		// happens per-chunk and the guard flushes on drop.
+		let Some(Ok(chunk)) = f else {
+			return;
+		};
+		if !saw_token {
+			saw_token = true;
+			log.update(|r| r.response.first_token = Some(Instant::now()));
+		}
+		if let Some(m) = &chunk.model_version {
+			log.update(|r| {
+				if r.response.provider_model.is_none() {
+					r.response.provider_model = Some(strng::new(m));
+				}
+			});
+		}
+		record_provider_chunk(&log, &chunk);
+		if let Some(um) = &chunk.usage_metadata {
+			let (prompt, completion, total) = um.counts();
+			log.update(|r| {
+				r.response.input_tokens = Some(prompt);
+				r.response.output_tokens = Some(completion);
+				r.response.total_tokens = Some(total);
+				r.response.cached_input_tokens = um.cached_content_token_count;
+				r.response.reasoning_tokens = um.thoughts_token_count;
+				r.response.service_tier = um
+					.service_tier
+					.as_deref()
+					.or(um.traffic_type.as_deref())
+					.map(strng::new);
+			});
+		}
+		if log_content.completion {
+			let text: String = chunk
+				.candidates
+				.first()
+				.and_then(|c| c.content.as_ref())
+				.map(|c| {
+					c.parts
+						.iter()
+						.filter_map(|p| match p {
+							vg::Part::Text(t) if t.thought != Some(true) => Some(t.text.as_str()),
+							_ => None,
+						})
+						.collect()
+				})
+				.unwrap_or_default();
+			if !text.is_empty() {
+				log.update(|r| {
+					let completion = r
+						.response
+						.completion
+						.get_or_insert_with(|| vec![String::new()]);
+					if let Some(first) = completion.first_mut() {
+						first.push_str(&text);
+					}
+				});
+			}
+		}
+	})
+}
+
+fn record_provider_chunk(log: &crate::StreamingUsageGuard, chunk: &vg::GenerateContentResponse) {
+	if let Some(id) = &chunk.response_id {
+		log.update(|r| r.response.response_id = Some(strng::new(id)));
+	}
+	for (i, candidate) in chunk.candidates.iter().enumerate() {
+		if let Some(reason) = &candidate.finish_reason {
+			let index = candidate.index.map_or(i, |index| index as usize);
+			log.update(|r| r.response.set_finish_reason(index, strng::new(reason)));
+		}
+	}
+}
+
 pub mod from_completions {
 	use serde::Deserialize;
 	use serde_json::{Value, json};
@@ -80,22 +167,18 @@ pub mod from_completions {
 			mime_from_ext_token(hint).map(str::to_string)
 		}
 	}
-	pub fn translate(
-		req: &types::completions::Request,
-		configured_model: Option<&str>,
-	) -> Result<Vec<u8>, AIError> {
-		let out = build_request(req, configured_model)?;
+	pub fn translate(req: &types::completions::Request) -> Result<Vec<u8>, AIError> {
+		let out = build_request(req)?;
 		serde_json::to_vec(&out).map_err(AIError::RequestMarshal)
 	}
 
 	pub(super) fn build_request(
 		req: &types::completions::Request,
-		configured_model: Option<&str>,
 	) -> Result<vg::GenerateContentRequest, AIError> {
-		let model = configured_model
-			.or(req.model.as_deref())
-			.unwrap_or_default()
-			.to_string();
+		let model = req
+			.model
+			.as_deref()
+			.ok_or_else(|| AIError::MissingField("model not specified".into()))?;
 
 		let (system_text, contents) = messages_to_contents(&req.messages)?;
 
@@ -118,7 +201,7 @@ pub mod from_completions {
 
 		let tools = build_tools(req);
 		let tool_config = build_tool_config(req);
-		let generation_config = build_generation_config(req, &model);
+		let generation_config = build_generation_config(req, model);
 
 		let cached_content = req
 			.rest
@@ -170,6 +253,7 @@ pub mod from_completions {
 			safety_settings,
 			cached_content,
 			labels,
+			rest: Default::default(),
 		})
 	}
 
@@ -323,6 +407,9 @@ pub mod from_completions {
 						"image_url" => {
 							parts.push(image_part(p.rest.get("image_url"))?);
 						},
+						"file" => {
+							parts.push(file_part(p.rest.get("file"))?);
+						},
 						_ => {},
 					}
 				}
@@ -332,6 +419,28 @@ pub mod from_completions {
 		Ok(parts)
 	}
 
+	fn inline_data_part(mime: &str, data: &str) -> vg::Part {
+		vg::Part::InlineData(vg::InlineDataPart {
+			inline_data: vg::Blob {
+				mime_type: canonical_mime(mime).to_string(),
+				data: data.to_string(),
+				rest: Value::Null,
+			},
+			rest: Value::Null,
+		})
+	}
+
+	fn file_data_part(mime: &str, uri: &str) -> vg::Part {
+		vg::Part::FileData(vg::FileDataPart {
+			file_data: vg::FileData {
+				mime_type: Some(canonical_mime(mime).to_string()),
+				file_uri: uri.to_string(),
+				rest: Value::Null,
+			},
+			rest: Value::Null,
+		})
+	}
+
 	fn image_part(image_url: Option<&Value>) -> Result<vg::Part, AIError> {
 		let url = image_url
 			.and_then(|u| u.get("url"))
@@ -339,14 +448,7 @@ pub mod from_completions {
 			.unwrap_or_default();
 
 		if let Some((mime, data)) = parse_data_url(url) {
-			return Ok(vg::Part::InlineData(vg::InlineDataPart {
-				inline_data: vg::Blob {
-					mime_type: canonical_mime(mime).to_string(),
-					data: data.to_string(),
-					rest: Value::Null,
-				},
-				rest: Value::Null,
-			}));
+			return Ok(inline_data_part(mime, data));
 		}
 
 		if url.starts_with("gs://") {
@@ -354,24 +456,91 @@ pub mod from_completions {
 			let Some(mime) =
 				explicit_mime_hint(image_url).or_else(|| mime_from_extension(url).map(str::to_string))
 			else {
-				return Err(AIError::InvalidResponse(strng::new(format!(
+				return Err(AIError::UnsupportedConversion(strng::new(format!(
 					"gs:// image_url ({url}) has no recognised extension or MIME hint; pass image_url.format (or mime_type/content_type), or use an object with a known extension"
 				))));
 			};
-			return Ok(vg::Part::FileData(vg::FileDataPart {
-				file_data: vg::FileData {
-					mime_type: Some(canonical_mime(&mime).to_string()),
-					file_uri: url.to_string(),
-					rest: Value::Null,
-				},
-				rest: Value::Null,
-			}));
+			return Ok(file_data_part(&mime, url));
 		}
 
 		// http(s) and anything else are not fetchable by Vertex.
-		Err(AIError::InvalidResponse(strng::new(format!(
+		Err(AIError::UnsupportedConversion(strng::new(format!(
 			"native Gemini path rejects http(s) image_url ({url}); upload to gs:// or send inline data:"
 		))))
+	}
+
+	/// Convert an OpenAI `file` content part into a Gemini part.
+	///
+	/// Inline `data:` payloads and raw base64 become `inlineData`; `gs://` and http(s) URIs in
+	/// `file_data` or `file_id` become `fileData`, which Vertex fetches itself.
+	fn file_part(file: Option<&Value>) -> Result<vg::Part, AIError> {
+		let field = |k: &str| {
+			file
+				.and_then(|f| f.get(k))
+				.and_then(Value::as_str)
+				.unwrap_or_default()
+		};
+		let file_data = field("file_data");
+		let file_id = field("file_id");
+		let hinted_mime = || {
+			explicit_mime_hint(file)
+				.or_else(|| mime_from_extension(field("filename")).map(str::to_string))
+		};
+
+		if let Some((mime, data)) = parse_data_url(file_data) {
+			if !mime.is_empty() {
+				return Ok(inline_data_part(mime, data));
+			}
+			// RFC 2397 allows an absent media type; Vertex rejects an empty mimeType.
+			let Some(mime) = hinted_mime() else {
+				return Err(AIError::UnsupportedConversion(strng::literal!(
+					"data: file_data has no media type; pass file.filename with a known extension (or mime_type/content_type)"
+				)));
+			};
+			return Ok(inline_data_part(&mime, data));
+		}
+
+		if let Some(uri) = [file_data, file_id]
+			.into_iter()
+			.find(|u| u.starts_with("gs://") || u.starts_with("https://") || u.starts_with("http://"))
+		{
+			// Drop the query and fragment from http(s) URIs: signed URLs put the extension before
+			// the query, and the query holds the signature, which must not appear in errors.
+			// gs:// object names may contain '?' and '#' literally.
+			let path = if uri.starts_with("gs://") {
+				uri
+			} else {
+				uri.split(['?', '#']).next().unwrap_or(uri)
+			};
+			let Some(mime) = hinted_mime().or_else(|| mime_from_extension(path).map(str::to_string))
+			else {
+				return Err(AIError::UnsupportedConversion(strng::new(format!(
+					"file ({path}) has no recognised extension or MIME hint; pass file.filename (or mime_type/content_type), or use a URI with a known extension"
+				))));
+			};
+			return Ok(file_data_part(&mime, uri));
+		}
+
+		// Raw base64 without a data URL wrapper, as bedrock.rs also accepts; mime from filename.
+		// A malformed `data:` value must not reach here, or its header becomes payload.
+		if !file_data.is_empty() && !file_data.contains("://") && !file_data.starts_with("data:") {
+			let Some(mime) = hinted_mime() else {
+				return Err(AIError::UnsupportedConversion(strng::literal!(
+					"raw base64 file_data has no MIME source; pass file.filename with a known extension (or mime_type/content_type), or wrap it in a data: URI"
+				)));
+			};
+			return Ok(inline_data_part(&mime, file_data));
+		}
+
+		if !file_id.is_empty() {
+			return Err(AIError::UnsupportedConversion(strng::new(format!(
+				"native Gemini path cannot resolve OpenAI file_id ({file_id}); Vertex has no OpenAI Files store. Send file.file_data as an inline data: URI, or put a gs:// or http(s) URI in file.file_data or file.file_id"
+			))));
+		}
+
+		Err(AIError::UnsupportedConversion(strng::new(
+			"file content part carries no payload; send inline bytes in file.file_data, or a gs:// or http(s) URI in file.file_data or file.file_id",
+		)))
 	}
 
 	fn text_part(text: &str) -> vg::Part {
@@ -477,6 +646,7 @@ pub mod from_completions {
 					.and_then(Value::as_str)
 					.map(str::to_string),
 				parameters: f.get("parameters").map(normalize_gemini_schema),
+				rest: Default::default(),
 			})
 			.collect();
 		if decls.is_empty() {
@@ -484,6 +654,7 @@ pub mod from_completions {
 		} else {
 			vec![vg::Tool {
 				function_declarations: decls,
+				rest: Default::default(),
 			}]
 		}
 	}
@@ -513,12 +684,14 @@ pub mod from_completions {
 				vg::FunctionCallingConfig {
 					mode: Some("ANY".into()),
 					allowed_function_names: name.map(|n| vec![n.to_string()]).unwrap_or_default(),
+					rest: Default::default(),
 				}
 			},
 			_ => return None,
 		};
 		Some(vg::ToolConfig {
 			function_calling_config: Some(cfg),
+			rest: Default::default(),
 		})
 	}
 
@@ -536,7 +709,7 @@ pub mod from_completions {
 			_ => Vec::new(),
 		};
 
-		let (response_mime_type, response_schema) = response_format(req);
+		let (response_mime_type, response_json_schema) = response_format(req);
 		let thinking_config = thinking_config(req, model);
 
 		let cfg = vg::GenerationConfig {
@@ -554,8 +727,10 @@ pub mod from_completions {
 			candidate_count: req.rest.get("n").and_then(Value::as_u64).map(|v| v as u32),
 			seed: req.seed,
 			response_mime_type,
-			response_schema,
+			response_schema: None,
+			response_json_schema,
 			thinking_config,
+			rest: Default::default(),
 		};
 
 		if cfg == vg::GenerationConfig::default() {
@@ -572,22 +747,26 @@ pub mod from_completions {
 		match rf.get("type").and_then(Value::as_str) {
 			Some("json_object") => (Some("application/json".into()), None),
 			Some("json_schema") => {
-				// Unwrap OpenAI's {schema, strict, name, description} and normalize the bare schema.
+				// Unwrap OpenAI's {schema, strict, name, description}. `responseJsonSchema` accepts
+				// raw JSON Schema ($defs/$ref/anyOf/additionalProperties) on both the Gemini API and
+				// Vertex AI, so the schema passes through unchanged — no normalization needed.
 				let schema = rf
 					.get("json_schema")
 					.and_then(|js| js.get("schema"))
-					.map(normalize_gemini_schema);
+					.cloned();
 				(Some("application/json".into()), schema)
 			},
 			_ => (None, None),
 		}
 	}
 
-	// Gemini's responseSchema / functionDeclarations[].parameters accept only a subset of JSON Schema.
-	// The normalization below is ported from litellm's `_build_vertex_schema` (BerriAI/litellm, MIT).
+	// Gemini's functionDeclarations[].parameters accept only a subset of JSON Schema (the
+	// generativelanguage v1beta content.proto Schema message), so tool parameters are normalized
+	// below. Structured-output schemas bypass this: they egress as raw JSON Schema via
+	// `responseJsonSchema`, which Google recommends over the legacy `responseSchema` subset.
 
-	/// Schema fields Gemini accepts. `format` is further pruned to enum/date-time and `enum` is
-	/// dropped on non-string types.
+	/// Schema fields Gemini accepts in `functionDeclarations[].parameters`.
+	/// `additionalProperties` is rejected and `enum` is dropped on non-string types.
 	const ALLOWED_SCHEMA_FIELDS: &[&str] = &[
 		"type",
 		"format",
@@ -607,10 +786,17 @@ pub mod from_completions {
 		"maximum",
 		"exclusiveMinimum",
 		"exclusiveMaximum",
+		"minItems",
+		"maxItems",
+		"minProperties",
+		"maxProperties",
+		"example",
 		"propertyOrdering",
 	];
 
-	/// Normalize an OpenAI/Pydantic JSON Schema into Gemini's responseSchema subset.
+	/// Normalize an OpenAI JSON Schema into the subset Gemini accepts for tool parameters:
+	/// inline `$ref`/`$defs`, rewrite unsupported keywords, and strip `additionalProperties`.
+	/// Caller-provided `propertyOrdering` is preserved; none is injected.
 	pub(super) fn normalize_gemini_schema(schema: &Value) -> Value {
 		let mut out = schema.clone();
 		let defs = take_defs(&mut out);
@@ -632,8 +818,9 @@ pub mod from_completions {
 		defs
 	}
 
-	/// Visit each direct child schema (`items`, `properties`, `anyOf`, `allOf`), shared by both passes
-	/// so they recurse the same keywords. (`clean_schema_node` flattens `allOf` first, so it is a no-op here.)
+	/// Visit each direct child schema (`items`, `properties`, `anyOf`, `allOf`, the schema form of
+	/// `additionalProperties`), shared by both passes so they recurse the same keywords.
+	/// (`clean_schema_node` flattens `allOf` first, so it is a no-op here.)
 	fn for_each_child_schema(
 		map: &mut serde_json::Map<String, Value>,
 		mut f: impl FnMut(&mut Value),
@@ -646,12 +833,19 @@ pub mod from_completions {
 				f(v);
 			}
 		}
-		for key in ["anyOf", "allOf"] {
+		for key in ["anyOf", "oneOf", "allOf"] {
 			if let Some(Value::Array(arr)) = map.get_mut(key) {
 				for v in arr.iter_mut() {
 					f(v);
 				}
 			}
+		}
+		// Boolean forms carry no subschema. An empty object means "anything goes" and must stay
+		// empty: recursing would let the typeless default rewrite it into {"type":"object"}.
+		if let Some(ap) = map.get_mut("additionalProperties")
+			&& ap.as_object().is_some_and(|o| !o.is_empty())
+		{
+			f(ap);
 		}
 	}
 
@@ -752,6 +946,20 @@ pub mod from_completions {
 			let ty = const_value_type(&c);
 			map.insert("enum".to_string(), Value::Array(vec![c]));
 			map.entry("type".to_string()).or_insert_with(|| ty.into());
+		}
+
+		// oneOf -> anyOf. Gemini's Schema proto has any_of only and Vertex silently ignores oneOf, which
+		// leaves the node typeless and defaults it to an empty object. "Exactly one" and "at least one"
+		// only differ for overlapping members, and anyOf is the closest Gemini can express. A node that
+		// already carries an anyOf gets the members appended (best-effort, as with allOf).
+		if let Some(Value::Array(members)) = map.remove("oneOf") {
+			changed = true;
+			match map.get_mut("anyOf") {
+				Some(Value::Array(existing)) => existing.extend(members),
+				_ => {
+					map.insert("anyOf".to_string(), Value::Array(members));
+				},
+			}
 		}
 
 		if let Some(Value::Array(types)) = map.get("type").cloned() {
@@ -874,31 +1082,39 @@ pub mod from_completions {
 			}
 		}
 
-		// additionalProperties is unsupported (boolean form and open-dict form alike).
-		map.remove("additionalProperties");
-
 		// Default any remaining typeless, non-union, non-enum node to an object.
 		if !map.contains_key("type") && !map.contains_key("anyOf") && !map.contains_key("enum") {
 			map.insert("type".to_string(), "object".into());
-		}
-
-		let drop_format = map
-			.get("format")
-			.and_then(Value::as_str)
-			.map(|f| f != "enum" && f != "date-time")
-			.unwrap_or(false);
-		if drop_format {
-			map.remove("format");
 		}
 
 		for_each_child_schema(map, clean_schema_node);
 		map.retain(|k, _| ALLOWED_SCHEMA_FIELDS.contains(&k.as_str()));
 	}
 
-	/// Gemini 3.x takes a `thinkingLevel` string; Gemini 2.5 takes an integer
-	/// `thinkingBudget`. Detected by model name.
+	/// Model families that take a `thinkingLevel` string instead of an integer
+	/// `thinkingBudget`, matched as a substring of the target model name. Gemini 2.5
+	/// and older still take the budget. Gemini 4 rejects the budget outright ("Use
+	/// thinkingLevel instead."); Gemini 3 accepts both but levels are the documented
+	/// control.
+	const THINKING_LEVEL_FAMILIES: &[&str] = &["gemini-3", "gemini-4", "gemma-4"];
+
+	/// Subset of `THINKING_LEVEL_FAMILIES` that only supports toggling thinking on or
+	/// off via the binary `high` / `minimal` levels. Gemma 4 on the Gemini API rejects
+	/// `thinkingBudget` ("Thinking budget is not supported for this model.") and has no
+	/// `low`/`medium` levels.
+	/// See <https://ai.google.dev/gemma/docs/core/gemma_on_gemini_api#thinking>.
+	const BINARY_THINKING_LEVEL_FAMILIES: &[&str] = &["gemma-4"];
+
+	/// Subset of `THINKING_LEVEL_FAMILIES` whose lowest supported level is `low`; they
+	/// reject `minimal`. Gemini 4 (e.g. gemini-4-argon) supports low/medium/high.
+	const NO_MINIMAL_THINKING_LEVEL_FAMILIES: &[&str] = &["gemini-4"];
+
+	fn matches_model_family(model: &str, families: &[&str]) -> bool {
+		families.iter().any(|family| model.contains(family))
+	}
+
 	fn uses_thinking_levels(model: &str) -> bool {
-		model.contains("gemini-3")
+		matches_model_family(model, THINKING_LEVEL_FAMILIES)
 	}
 
 	fn thinking_config(req: &types::completions::Request, model: &str) -> Option<vg::ThinkingConfig> {
@@ -912,11 +1128,42 @@ pub mod from_completions {
 
 		let effort = req.reasoning_effort.as_ref()?;
 		if uses_thinking_levels(model) {
+			// Binary-level models clamp the shared scale to `minimal`/`high`. For them
+			// `none` sends `minimal` rather than omitting thinkingConfig, because they
+			// think by default when the config is absent and `minimal` is the only way
+			// to switch thinking off. Models without a `minimal` level clamp it up to
+			// `low`; for every other level model `none` omits thinkingConfig.
+			let binary = matches_model_family(model, BINARY_THINKING_LEVEL_FAMILIES);
+			let no_minimal = matches_model_family(model, NO_MINIMAL_THINKING_LEVEL_FAMILIES);
 			let level = match effort {
-				types::completions::typed::ReasoningEffort::None => return None,
-				types::completions::typed::ReasoningEffort::Minimal => "minimal",
-				types::completions::typed::ReasoningEffort::Low => "low",
-				types::completions::typed::ReasoningEffort::Medium => "medium",
+				types::completions::typed::ReasoningEffort::None => {
+					if binary {
+						"minimal"
+					} else {
+						return None;
+					}
+				},
+				types::completions::typed::ReasoningEffort::Minimal => {
+					if no_minimal {
+						"low"
+					} else {
+						"minimal"
+					}
+				},
+				types::completions::typed::ReasoningEffort::Low => {
+					if binary {
+						"minimal"
+					} else {
+						"low"
+					}
+				},
+				types::completions::typed::ReasoningEffort::Medium => {
+					if binary {
+						"high"
+					} else {
+						"medium"
+					}
+				},
 				types::completions::typed::ReasoningEffort::High
 				| types::completions::typed::ReasoningEffort::Xhigh
 				| types::completions::typed::ReasoningEffort::Max => "high",
@@ -925,6 +1172,7 @@ pub mod from_completions {
 				thinking_level: Some(level.into()),
 				thinking_budget: None,
 				include_thoughts: Some(true),
+				rest: Default::default(),
 			})
 		} else {
 			// Gemini 2.5 takes the shared conservative budget scale. Some models cap the
@@ -935,6 +1183,7 @@ pub mod from_completions {
 				thinking_level: None,
 				thinking_budget: Some(budget),
 				include_thoughts: Some(true),
+				rest: Default::default(),
 			})
 		}
 	}
@@ -944,7 +1193,7 @@ pub mod to_completions {
 	use std::collections::HashMap;
 	use std::time::Instant;
 
-	use axum_core::body::Body;
+	use agent_http::Body;
 	use serde_json::Value;
 
 	use super::*;
@@ -960,7 +1209,12 @@ pub mod to_completions {
 		let typed = build_response(&resp);
 		let inner =
 			json::convert::<_, types::completions::Response>(&typed).map_err(AIError::ResponseParsing)?;
-		Ok(Box::new(inner))
+		Ok(Box::new(super::super::ProviderResponse {
+			response: inner,
+			usage: None,
+			id: resp.response_id.as_deref().map(strng::new),
+			finish_reasons: resp.finish_reasons(),
+		}))
 	}
 
 	#[derive(Default)]
@@ -1010,28 +1264,6 @@ pub mod to_completions {
 			.unwrap_or_else(|| format!("call_{seed}_{index}"))
 	}
 
-	fn assistant_message(
-		content: Option<String>,
-		reasoning_content: Option<String>,
-		tool_calls: Option<Vec<completions::MessageToolCalls>>,
-	) -> completions::ResponseMessage {
-		completions::ResponseMessage {
-			role: completions::Role::Assistant,
-			content,
-			reasoning_content,
-			// Known limitation: a Gemini-3 `thoughtSignature` on a reasoning-only turn (no tool call
-			// to carry it in a tool_call id) is dropped, since the OpenAI shape has no signature slot.
-			// Tool-call signatures still round-trip via the tool_call id.
-			reasoning_signature: None,
-			tool_calls,
-			#[allow(deprecated)]
-			function_call: None,
-			refusal: None,
-			audio: None,
-			extra: None,
-		}
-	}
-
 	fn build_response(resp: &vg::GenerateContentResponse) -> completions::Response {
 		let model = resp.model_version.clone().unwrap_or_default();
 		let id = resp
@@ -1052,8 +1284,12 @@ pub mod to_completions {
 				completions::FinishReason::Stop
 			};
 			vec![completions::ChatChoice {
+				rest: Default::default(),
 				index: 0,
-				message: assistant_message(Some(String::new()), None, None),
+				message: completions::ResponseMessage {
+					content: Some(String::new()),
+					..completions::ResponseMessage::assistant()
+				},
 				finish_reason: Some(finish),
 				logprobs: None,
 			}]
@@ -1073,7 +1309,7 @@ pub mod to_completions {
 			model,
 			choices,
 			usage: resp.usage_metadata.as_ref().map(build_usage),
-			service_tier: None,
+			service_tier: resp.usage_metadata.as_ref().and_then(openai_service_tier),
 			system_fingerprint: None,
 		}
 	}
@@ -1103,6 +1339,7 @@ pub mod to_completions {
 						name: call.name.to_string(),
 						arguments: encode_args(call.args),
 					},
+					extra_content: None,
 				})
 			})
 			.collect();
@@ -1119,8 +1356,18 @@ pub mod to_completions {
 		let tool_calls = has_tool_calls.then_some(tool_calls);
 
 		completions::ChatChoice {
+			rest: Default::default(),
 			index,
-			message: assistant_message(content, reasoning, tool_calls),
+			message: completions::ResponseMessage {
+				content,
+				tool_calls,
+				reasoning_content: reasoning,
+				// Known limitation: a Gemini-3 `thoughtSignature` on a reasoning-only turn (no tool call
+				// to carry it in a tool_call id) is dropped, since the OpenAI shape has no signature slot.
+				// Tool-call signatures still round-trip via the tool_call id.
+				reasoning_signature: None,
+				..completions::ResponseMessage::assistant()
+			},
 			finish_reason: Some(finish),
 			logprobs: None,
 		}
@@ -1280,10 +1527,9 @@ pub mod to_completions {
 				.map(build_usage);
 			let choices = if has_delta || finish.is_some() {
 				vec![completions::ChatChoiceStream {
-					index: 0,
 					delta,
 					finish_reason: finish,
-					logprobs: None,
+					..Default::default()
 				}]
 			} else {
 				vec![]
@@ -1297,7 +1543,7 @@ pub mod to_completions {
 				choices,
 				created: self.created,
 				model: self.model_version.clone(),
-				service_tier: None,
+				service_tier: chunk.usage_metadata.as_ref().and_then(openai_service_tier),
 				system_fingerprint: None,
 				object: "chat.completion.chunk".to_string(),
 				usage,
@@ -1317,6 +1563,7 @@ pub mod to_completions {
 	) -> Body {
 		let mut state = StreamState::new();
 		let mut saw_token = false;
+		let mut last_token_at: Option<Instant> = None;
 		let mut completion = log_content.completion.then(String::new);
 		let mut tool_calls: Option<LoggedToolCalls> = log_content.tool_calls.then(HashMap::new);
 		let body = parse::sse::json_transform_multi::<
@@ -1330,12 +1577,19 @@ pub mod to_completions {
 					tracing::debug!("failed to parse gemini stream chunk: {e}");
 					return vec![];
 				},
-				parse::sse::SseJsonEvent::Done => return vec![],
+				parse::sse::SseJsonEvent::Done
+				| parse::sse::SseJsonEvent::Eof
+				| parse::sse::SseJsonEvent::Error => return vec![],
 			};
 
+			let now = Instant::now();
 			if !saw_token {
 				saw_token = true;
-				log.update(|r| r.response.first_token = Some(Instant::now()));
+				last_token_at = Some(now);
+				log.update(|r| r.response.first_token = Some(now));
+			} else if let Some(prev) = last_token_at.replace(now) {
+				let gap = now.duration_since(prev);
+				log.update(|r| r.response.inter_chunk_latencies.record(gap));
 			}
 			if let Some(m) = &chunk.model_version {
 				log.update(|r| {
@@ -1344,14 +1598,20 @@ pub mod to_completions {
 					}
 				});
 			}
+			record_provider_chunk(&log, &chunk);
 			if let Some(um) = &chunk.usage_metadata {
-				let (prompt, completion, total) = usage_counts(um);
+				let (prompt, completion, total) = um.counts();
 				log.update(|r| {
 					r.response.input_tokens = Some(prompt);
 					r.response.output_tokens = Some(completion);
 					r.response.total_tokens = Some(total);
 					r.response.cached_input_tokens = um.cached_content_token_count;
 					r.response.reasoning_tokens = um.thoughts_token_count;
+					r.response.service_tier = um
+						.service_tier
+						.as_deref()
+						.or(um.traffic_type.as_deref())
+						.map(strng::new);
 				});
 			}
 
@@ -1419,17 +1679,20 @@ pub mod to_completions {
 		parse::sse::append_done_on_success(body)
 	}
 
-	/// Prompt, completion, and total token counts from Gemini usage metadata
-	/// (total falls back to prompt + completion when absent).
-	fn usage_counts(um: &vg::UsageMetadata) -> (u64, u64, u64) {
-		let prompt = um.prompt_token_count.unwrap_or(0);
-		let completion = um.candidates_token_count.unwrap_or(0);
-		let total = um.total_token_count.unwrap_or(prompt + completion);
-		(prompt, completion, total)
+	/// Maps Gemini service tiers and Vertex traffic types to OpenAI service tiers.
+	fn openai_service_tier(um: &vg::UsageMetadata) -> Option<String> {
+		let tier = match um.service_tier.as_deref().or(um.traffic_type.as_deref())? {
+			"standard" | "ON_DEMAND" => "default",
+			"flex" | "ON_DEMAND_FLEX" => "flex",
+			"priority" | "ON_DEMAND_PRIORITY" => "priority",
+			"PROVISIONED_THROUGHPUT" => "scale",
+			_ => return None,
+		};
+		Some(tier.to_string())
 	}
 
 	fn build_usage(um: &vg::UsageMetadata) -> completions::Usage {
-		let (prompt, completion, total) = usage_counts(um);
+		let (prompt, completion, total) = um.counts();
 		completions::Usage {
 			prompt_tokens: prompt as u32,
 			completion_tokens: completion as u32,
@@ -1437,20 +1700,16 @@ pub mod to_completions {
 			prompt_tokens_details: um.cached_content_token_count.map(|c| {
 				completions::UsagePromptDetails {
 					cached_tokens: Some(c),
-					audio_tokens: None,
-					cache_write_tokens: None,
-					rest: Value::Null,
+					..Default::default()
 				}
 			}),
 			completion_tokens_details: um.thoughts_token_count.map(|t| {
 				completions::UsageCompletionDetails {
 					reasoning_tokens: Some(t),
-					audio_tokens: None,
-					rest: Value::Null,
+					..Default::default()
 				}
 			}),
-			cache_read_input_tokens: None,
-			cache_creation_input_tokens: None,
+			..Default::default()
 		}
 	}
 }

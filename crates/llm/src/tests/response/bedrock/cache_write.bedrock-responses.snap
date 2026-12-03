@@ -39,7 +39,7 @@ info:
     ],
     "model": "input-model",
     "usage": {
-      "input_tokens": 16,
+      "input_tokens": 2403,
       "output_tokens": 9,
       "input_tokens_details": {
         "cached_tokens": 0,
@@ -60,6 +60,9 @@ info:
     "reasoning_tokens": 0,
     "cache_creation_input_tokens": 2387,
     "cached_input_tokens": 0,
-    "provider_model": "input-model"
+    "provider_model": "input-model",
+    "finish_reasons": [
+      "end_turn"
+    ]
   }
 }

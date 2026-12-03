@@ -10,10 +10,25 @@ info:
           text: Cached user input
           prompt_cache_breakpoint:
             mode: explicit
+        - type: input_image
+          image_url: "data:image/png;base64,aGVsbG8="
+          prompt_cache_breakpoint:
+            mode: explicit
+        - type: input_file
+          file_data: aGVsbG8=
+          filename: notes.txt
+          prompt_cache_breakpoint:
+            mode: explicit
     - role: system
       content:
         - type: input_text
           text: Cached system input
+          prompt_cache_breakpoint:
+            mode: explicit
+    - role: developer
+      content:
+        - type: input_text
+          text: Cached developer input
           prompt_cache_breakpoint:
             mode: explicit
 ---
@@ -29,6 +44,26 @@ info:
             "prompt_cache_breakpoint": {
               "mode": "explicit"
             }
+          },
+          {
+            "type": "image_url",
+            "image_url": {
+              "url": "data:image/png;base64,aGVsbG8=",
+              "detail": "auto"
+            },
+            "prompt_cache_breakpoint": {
+              "mode": "explicit"
+            }
+          },
+          {
+            "type": "file",
+            "file": {
+              "file_data": "aGVsbG8=",
+              "filename": "notes.txt"
+            },
+            "prompt_cache_breakpoint": {
+              "mode": "explicit"
+            }
           }
         ]
       },
@@ -38,6 +73,18 @@ info:
           {
             "type": "text",
             "text": "Cached system input",
+            "prompt_cache_breakpoint": {
+              "mode": "explicit"
+            }
+          }
+        ]
+      },
+      {
+        "role": "developer",
+        "content": [
+          {
+            "type": "text",
+            "text": "Cached developer input",
             "prompt_cache_breakpoint": {
               "mode": "explicit"
             }
@@ -63,6 +110,10 @@ info:
       {
         "role": "system",
         "content": "Cached system input"
+      },
+      {
+        "role": "developer",
+        "content": "Cached developer input"
       }
     ]
   }

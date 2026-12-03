@@ -40,7 +40,7 @@ info:
     "model": "input-model",
     "usage": {
       "input_tokens": 7,
-      "output_tokens": 12,
+      "output_tokens": 395,
       "input_tokens_details": {
         "cached_tokens": 0
       },
@@ -57,10 +57,14 @@ info:
   },
   "parsed": {
     "input_tokens": 7,
-    "output_tokens": 12,
+    "output_tokens": 395,
     "total_tokens": 402,
     "reasoning_tokens": 0,
     "cached_input_tokens": 0,
-    "provider_model": "input-model"
+    "provider_model": "input-model",
+    "response_id": "9W7VaabzK7KPjMcPnYGiuAU",
+    "finish_reasons": [
+      "length"
+    ]
   }
 }
